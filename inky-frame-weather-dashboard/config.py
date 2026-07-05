@@ -19,8 +19,6 @@ SLEEP_INTERVAL_MINUTES = 60
 
 # When a fetch fails we keep the last good reading on screen and retry sooner
 # (with backoff) rather than blanking the display with an error. Once the
-# displayed data is older than this - whether the API is failing or WiFi is
-# down - we give up and show the error screen, so a wall-mounted panel never
-# shows day-old weather. The default 360 (6h) is one full forecast window; a few
-# hours is fine, keep it well under 24h. Should be >= the refresh cadence above.
+# displayed data is older than this, whether the API is failing or WiFi is
+# down, we give up and show the error screen.
 MAX_STALE_MINUTES = 360
