@@ -122,7 +122,13 @@ def _render_weather(info):
         fetch_status = '<span class="fetch-ok">OK</span>'
     elif info.get("last_fetch_ok") is False:
         err = info.get("last_fetch_error") or "unknown error"
-        fetch_status = f'<span class="fetch-fail">FAIL: {_esc(err)}</span>'
+        fails = info.get("consecutive_failures")
+        count = f" (&times;{fails})" if fails else ""
+        fetch_status = f'<span class="fetch-fail">FAIL{count}: {_esc(err)}</span>'
+
+    data_age = _fmt_age(info.get("data_age_s"))
+    if info.get("showing_stale"):
+        data_age += ' &middot; <span class="fetch-fail">stale, retrying</span>'
 
     next_in = info.get("next_refresh_in_s")
     if next_in is None:
@@ -143,6 +149,7 @@ def _render_weather(info):
         '<table>'
         f'<tr><th>Location</th><td><span class="location">{_esc(info.get("location_name"))}</span></td></tr>'
         f'<tr><th>Last fetch</th><td>{_fmt_age(info.get("last_fetch_age_s"))} &middot; {fetch_status}</td></tr>'
+        f'<tr><th>Data shown</th><td>{data_age}</td></tr>'
         f'<tr><th>Next refresh</th><td>{next_text}</td></tr>'
         f'<tr><th>Source URL</th><td>{url_html}</td></tr>'
         '</table>'

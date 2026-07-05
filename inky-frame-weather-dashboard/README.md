@@ -64,7 +64,16 @@ LATITUDE  = 00.0000  # max 4 decimal places
 LONGITUDE = 00.0000  # max 4 decimal places
 UTC_OFFSET_HOURS = 0  # eg. for BST use 1, for CEST use 2
 SLEEP_INTERVAL_MINUTES = 60  # minutes between fetch + render cycles
+MAX_STALE_MINUTES = 360  # keep last good reading on screen this long (6h) before showing an error
 ```
+
+On a failed fetch the device keeps the last good reading on screen and retries
+sooner, backing off (5 → 10 → 20 → 40 min, capped at `SLEEP_INTERVAL_MINUTES`)
+rather than blanking the panel. A transient outage therefore never replaces the
+weather with an error. Only once the displayed data is older than
+`MAX_STALE_MINUTES` does it fall back to the error screen - and that ceiling
+holds even while WiFi is down, so a sustained outage can never strand day-old
+weather on the panel.
 
 ### 4. Upload to Inky Frame
 
@@ -96,7 +105,7 @@ echo "192.168.1.42" > .push_host
 While the device is running, point a browser at `http://<device-ip>/` for a live status page (auto-refreshes every 5s):
 
 - **Device**: IP, local time, uptime, WiFi RSSI, free heap.
-- **Weather fetch**: location, last fetch age + status, next refresh ETA.
+- **Weather fetch**: location, last fetch age + status (with failure count), age of the data currently shown (flagged `stale, retrying` during an outage), next refresh ETA.
 - Footer links: `/status` (JSON snapshot), `/logs` (rotating log on SD, 4 KB RAM fallback), `/logs?download=1` (save as `device.log`), `/ascii` (ASCII render of the latest weather), `/config` (current `config.py` source).
 - Reboot button (POSTs to `/reboot`).
 

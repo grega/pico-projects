@@ -13,6 +13,12 @@ import logger
 import screen
 import webserver
 from config import LOCATION_NAME, LATITUDE, LONGITUDE, UTC_OFFSET_HOURS, SLEEP_INTERVAL_MINUTES
+try:
+    from config import MAX_STALE_MINUTES
+except ImportError:
+    # Code and config are pushed separately; tolerate an older config.py that
+    # predates this key rather than failing the import and blacking out the panel.
+    MAX_STALE_MINUTES = 360
 from weather_utils import connect_wifi, reconnect_wifi, fetch_weather, weather_url, parse_weather
 
 # Install log capture as the very first thing we do so every subsequent print()
@@ -24,15 +30,27 @@ logger.install()
 # ---------------------------------------------------------------------------
 
 _boot_ticks_ms = time.ticks_ms()
-_last_fetch_ticks_ms = None
+_last_fetch_ticks_ms = None       # last fetch *attempt* (ok or not)
 _last_fetch_ok = None
 _last_fetch_error = None
 _last_render_ticks_ms = None
-_last_weather = None  # most recent parsed weather dict, served by /ascii
+_last_weather = None              # most recent parsed weather dict, served by /ascii
+_last_good_ticks_ms = None        # last *successful* fetch - drives staleness
+_consecutive_failures = 0         # resets to 0 on any success; drives retry backoff
+_screen_mode = None               # None | "weather" | "error" - what's on the panel
+_error_sig = None                 # (title, subtitle) last painted, so we don't repaint it
 _reboot_requested = False
 
 REFRESH_INTERVAL_MS = SLEEP_INTERVAL_MINUTES * 60 * 1000
 POLL_INTERVAL_MS = 100
+
+# On a failed fetch we retry sooner than the normal cadence, backing off
+# exponentially from RETRY_BASE_MS (5, 10, 20... min) up to REFRESH_INTERVAL_MS.
+RETRY_BASE_MS = 5 * 60 * 1000
+# Keep the last good reading on screen until it is older than this, then fall
+# back to the error screen. Floored at the refresh cadence so it can never be
+# stricter than a single normal cycle.
+MAX_STALE_MS = max(MAX_STALE_MINUTES * 60 * 1000, REFRESH_INTERVAL_MS)
 
 
 # ---------------------------------------------------------------------------
@@ -63,9 +81,13 @@ def _collect_status():
     if _last_fetch_ticks_ms is not None:
         last_fetch_age_s = time.ticks_diff(now, _last_fetch_ticks_ms) // 1000
 
+    data_age_s = None
+    if _last_good_ticks_ms is not None:
+        data_age_s = time.ticks_diff(now, _last_good_ticks_ms) // 1000
+
     next_refresh_in_s = None
     if _last_render_ticks_ms is not None:
-        remaining_ms = REFRESH_INTERVAL_MS - time.ticks_diff(now, _last_render_ticks_ms)
+        remaining_ms = _next_interval_ms() - time.ticks_diff(now, _last_render_ticks_ms)
         next_refresh_in_s = max(0, remaining_ms // 1000)
 
     rssi = None
@@ -94,6 +116,9 @@ def _collect_status():
         "last_fetch_age_s": last_fetch_age_s,
         "last_fetch_ok": _last_fetch_ok,
         "last_fetch_error": _last_fetch_error,
+        "data_age_s": data_age_s,
+        "consecutive_failures": _consecutive_failures,
+        "showing_stale": _last_fetch_ok is False and _screen_mode == "weather",
         "next_refresh_in_s": next_refresh_in_s,
     }
 
@@ -206,9 +231,78 @@ def _mount_sd():
         print(f"Failed to mount SD card: {e}")
 
 
+def _next_interval_ms():
+    """How long to wait before the next fetch: the normal cadence, or a shorter
+    exponential backoff (RETRY_BASE_MS, doubling, capped at the normal cadence)
+    while fetches are failing, so we recover quickly from a transient outage."""
+    if _consecutive_failures > 0:
+        shift = min(_consecutive_failures - 1, 8)  # cap the shift; min() caps the result
+        return min(RETRY_BASE_MS << shift, REFRESH_INTERVAL_MS)
+    return REFRESH_INTERVAL_MS
+
+
+def _render_error_once(title, subtitle):
+    """Paint the error screen, but skip the ~30s e-ink refresh if that exact
+    error is already showing - repeated failures shouldn't repaint it."""
+    global _screen_mode, _error_sig
+    sig = (title, subtitle)
+    if _screen_mode == "error" and _error_sig == sig:
+        return
+    screen.render_error(title, subtitle)
+    _screen_mode = "error"
+    _error_sig = sig
+
+
+def _data_stale_ms():
+    """Age of the reading currently on the panel, or None if we've never had a
+    good fetch (nothing to be stale)."""
+    if _last_good_ticks_ms is None:
+        return None
+    return time.ticks_diff(time.ticks_ms(), _last_good_ticks_ms)
+
+
+def _error_if_data_stale():
+    """Backstop for the WiFi-reconnect loop. While blocked reconnecting we keep
+    the last good weather on screen, but a *sustained* outage must not leave the
+    panel showing day-old data (Monday's weather on Wednesday). Once it crosses
+    MAX_STALE_MS, replace it with the error screen even though we're offline."""
+    stale_ms = _data_stale_ms()
+    if stale_ms is not None and stale_ms >= MAX_STALE_MS:
+        _render_error_once("Weather unavailable",
+                           f"Offline >{MAX_STALE_MS // 3600000}h - check /sd/logs/")
+
+
+def _fetch_failed(status_error, err_title, err_subtitle):
+    """Shared failure path. Record the failure, then either keep the last good
+    reading on the panel (while it's still fresh enough) or fall back to the
+    error screen. The caller has already logged the specifics."""
+    global _last_fetch_ok, _last_fetch_error, _consecutive_failures
+
+    _last_fetch_ok = False
+    _last_fetch_error = status_error
+    _consecutive_failures += 1
+
+    stale_ms = _data_stale_ms()
+    if _last_weather is not None and stale_ms is not None and stale_ms < MAX_STALE_MS:
+        # Leave the display untouched - showing slightly stale weather beats
+        # burning an e-ink refresh on an error screen we'll replace shortly.
+        print(f"Fetch failed ({_consecutive_failures}x); keeping last good data "
+              f"({stale_ms // 60000} min old), retrying in ~{_next_interval_ms() // 60000} min")
+        return
+
+    if _last_weather is not None:
+        print(f"Last good data older than {MAX_STALE_MS // 60000} min - showing error screen")
+    _render_error_once(err_title, err_subtitle)
+
+
 def _render_weather():
-    """Fetch + draw the weather screen. Updates _last_fetch_* globals."""
-    global _last_fetch_ticks_ms, _last_fetch_ok, _last_fetch_error, _last_weather
+    """Fetch + draw the weather screen. Updates _last_fetch_* globals.
+
+    On a failed fetch/parse we keep the previous reading on screen (see
+    _fetch_failed) rather than blanking a wall-mounted panel on every blip."""
+    global _last_fetch_ticks_ms, _last_fetch_ok, _last_fetch_error
+    global _last_weather, _last_good_ticks_ms, _consecutive_failures
+    global _screen_mode, _error_sig
 
     _last_fetch_ticks_ms = time.ticks_ms()
 
@@ -216,44 +310,43 @@ def _render_weather():
     if raw is None:
         # A None here is usually a DNS failure on an "associated", but dead, link (OSError -2)
         # isconnected() still reports True, so _check_wifi_still_up() never fires
-        # Force a full reconnect to refresh the DHCP/DNS lease and make one more attempt before falling back to the error screen
+        # Force a full reconnect to refresh the DHCP/DNS lease and make one more attempt before falling back
         print("Weather fetch failed - forcing WiFi reconnect and retrying once")
         if reconnect_wifi():
             raw = fetch_weather(LATITUDE, LONGITUDE)
 
     if raw is None:
-        _last_fetch_ok = False
-        _last_fetch_error = "API fetch failed (see /logs)"
-        screen.render_error("Weather fetch failed",
-                            "API unreachable - check /logs")
+        _fetch_failed("API fetch failed (see /logs)",
+                      "Weather fetch failed", "API unreachable - check /logs")
         return
 
     weather = parse_weather(raw, UTC_OFFSET_HOURS)
     if not weather:
-        _last_fetch_ok = False
-        _last_fetch_error = "API returned unexpected data (see /logs)"
-        screen.render_error("Weather parse failed",
-                            "Unexpected API response - check /logs")
+        _fetch_failed("API returned unexpected data (see /logs)",
+                      "Weather parse failed", "Unexpected API response - check /logs")
         return
 
     _last_fetch_ok = True
     _last_fetch_error = None
     _last_weather = weather
+    _last_good_ticks_ms = _last_fetch_ticks_ms
+    _consecutive_failures = 0
 
     print("Updating display...")
     screen.render_weather(weather, LOCATION_NAME, UTC_OFFSET_HOURS)
+    _screen_mode = "weather"
+    _error_sig = None
     print("Done")
 
 
 def _safe_render():
     """Wrap _render_weather() so a failure marks status but never escapes."""
-    global _last_fetch_ok, _last_fetch_error
     try:
         _render_weather()
     except Exception as e:
-        _last_fetch_ok = False
-        _last_fetch_error = f"{type(e).__name__}: {e}"
         logger.log_exception(e, label="Render failed")
+        _fetch_failed(f"{type(e).__name__}: {e}",
+                      "Weather render failed", "Unexpected error - check /logs")
 
 
 # ---------------------------------------------------------------------------
@@ -279,9 +372,11 @@ def _ensure_wifi(show_error_screen=True):
     """Block until WiFi is connected, retrying forever with exponential backoff.
 
     Used at boot (where we want the error screen so a wall-mounted device
-    shows *something* useful) and for mid-run drop recovery (where we DON'T
-    want to clobber the weather display - a transient drop shouldn't burn a
-    30 s e-ink refresh on an error screen that'll be replaced moments later).
+    shows *something* useful) and for mid-run drop recovery (where we keep the
+    weather on screen - a transient drop shouldn't burn a 30 s e-ink refresh on
+    an error that'll be replaced moments later - until the reading goes stale
+    past MAX_STALE_MS, at which point we do fall back to the error screen so a
+    sustained outage never leaves day-old weather on the panel).
     """
     backoff_s = 10
     attempts = 0
@@ -293,8 +388,12 @@ def _ensure_wifi(show_error_screen=True):
         attempts += 1
         if attempts == 1 and show_error_screen:
             print("WiFi connect failed - entering retry loop")
-            screen.render_error("WiFi Connection Failed",
-                                "Retrying - logs on SD: /sd/logs/")
+            _render_error_once("WiFi Connection Failed",
+                               "Retrying - logs on SD: /sd/logs/")
+        else:
+            # Mid-run drop: keep the last weather up rather than clobbering it on
+            # a transient blip, but don't let a sustained outage strand stale data.
+            _error_if_data_stale()
         print(f"WiFi attempt {attempts} failed; next retry in {backoff_s}s")
         time.sleep(backoff_s)
         backoff_s = min(backoff_s * 2, 300)  # cap at 5 min between attempts
@@ -338,7 +437,7 @@ def main():
 
         now = time.ticks_ms()
         if _last_render_ticks_ms is None or \
-                time.ticks_diff(now, _last_render_ticks_ms) >= REFRESH_INTERVAL_MS:
+                time.ticks_diff(now, _last_render_ticks_ms) >= _next_interval_ms():
             _safe_render()
             _last_render_ticks_ms = time.ticks_ms()
             gc.collect()
