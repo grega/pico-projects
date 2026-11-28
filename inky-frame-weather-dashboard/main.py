@@ -8,18 +8,19 @@ import sdcard
 import time
 
 import ascii
+import config
 import dashboard
 import logger
 import screen
+import watchdog
 import webserver
 from config import LOCATION_NAME, LATITUDE, LONGITUDE, UTC_OFFSET_HOURS, SLEEP_INTERVAL_MINUTES
-try:
-    from config import MAX_STALE_MINUTES
-except ImportError:
-    # Code and config are pushed separately; tolerate an older config.py that
-    # predates this key rather than failing the import and blacking out the panel.
-    MAX_STALE_MINUTES = 360
 from weather_utils import connect_wifi, reconnect_wifi, fetch_weather, weather_url, parse_weather
+
+# Optional keys - config.py is pushed separately and may predate them.
+MAX_STALE_MINUTES = getattr(config, "MAX_STALE_MINUTES", 360)
+WATCHDOG_ENABLED = getattr(config, "WATCHDOG_ENABLED", True)
+REBOOT_EVERY_HOURS = getattr(config, "REBOOT_EVERY_HOURS", 6)
 
 # Install log capture as the very first thing we do so every subsequent print()
 # is recorded - both in the RAM ring and (once SD is attached) on disk.
@@ -40,6 +41,12 @@ _consecutive_failures = 0         # resets to 0 on any success; drives retry bac
 _screen_mode = None               # None | "weather" | "error" - what's on the panel
 _error_sig = None                 # (title, subtitle) last painted, so we don't repaint it
 _reboot_requested = False
+_heap_after_gc = None             # (free, alloc, largest_block) measured after each cycle
+
+try:
+    _FIRMWARE = os.uname().version
+except Exception:
+    _FIRMWARE = None
 
 REFRESH_INTERVAL_MS = SLEEP_INTERVAL_MINUTES * 60 * 1000
 POLL_INTERVAL_MS = 100
@@ -51,6 +58,12 @@ RETRY_BASE_MS = 5 * 60 * 1000
 # back to the error screen. Floored at the refresh cadence so it can never be
 # stricter than a single normal cycle.
 MAX_STALE_MS = max(MAX_STALE_MINUTES * 60 * 1000, REFRESH_INTERVAL_MS)
+
+# Capped at 144h: ticks_diff() is only valid up to ~6.2 days. 0 disables.
+REBOOT_EVERY_MS = min(REBOOT_EVERY_HOURS, 144) * 3600 * 1000
+
+# Must exceed the longest legitimate block (~10 min worst-case fetch cycle).
+WATCHDOG_HANG_MINUTES = 15
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +133,15 @@ def _collect_status():
         "consecutive_failures": _consecutive_failures,
         "showing_stale": _last_fetch_ok is False and _screen_mode == "weather",
         "next_refresh_in_s": next_refresh_in_s,
+        "watchdog": watchdog.state(),
+        "sd_logging": logger.sd_state(),
+        "reboot_every_hours": REBOOT_EVERY_MS // 3600000,
+        "heap_after_gc": None if _heap_after_gc is None else {
+            "free_bytes": _heap_after_gc[0],
+            "alloc_bytes": _heap_after_gc[1],
+            "largest_block_bytes": _heap_after_gc[2],
+        },
+        "firmware": _FIRMWARE,
     }
 
 
@@ -148,12 +170,11 @@ def _handle_status(body, query):
 
 
 def _handle_logs(body, query):
-    payload = logger.get_logs()
+    extra_headers = None
     if "download=1" in query:
         # Trigger "Save as..." in the browser instead of inline display.
-        return (200, "text/plain; charset=utf-8", payload,
-                {"Content-Disposition": "attachment; filename=device.log"})
-    return (200, "text/plain; charset=utf-8", payload)
+        extra_headers = {"Content-Disposition": "attachment; filename=device.log"}
+    return (200, "text/plain; charset=utf-8", logger.stream_logs, extra_headers)
 
 
 def _handle_ascii(body, query):
@@ -202,14 +223,21 @@ def _register_routes():
     webserver.route("POST", "/reboot", _handle_reboot)
 
 
+def _reboot(reason):
+    """machine.reset() also shows as WDT_RESET on the next boot, so a WDT_RESET
+    without a preceding 'Rebooting:' line means the watchdog fired."""
+    print(f"Rebooting: {reason}")
+    # Give the FIN packet time to reach the client. 200ms was too short on
+    # slower WiFi networks - the chip would reset before the close had
+    # propagated, and push.py would see an RST instead of a clean FIN.
+    time.sleep_ms(500)
+    machine.reset()
+
+
 def _poll_webserver():
     webserver.poll()
     if _reboot_requested:
-        # Give the FIN packet time to reach the client. 200ms was too short on
-        # slower WiFi networks - the chip would reset before the close had
-        # propagated, and push.py would see an RST instead of a clean FIN.
-        time.sleep_ms(500)
-        machine.reset()
+        _reboot("requested via /reboot")
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +361,9 @@ def _render_weather():
     _consecutive_failures = 0
 
     print("Updating display...")
+    probe = watchdog.probe_begin()
     screen.render_weather(weather, LOCATION_NAME, UTC_OFFSET_HOURS)
+    watchdog.probe_end(probe)
     _screen_mode = "weather"
     _error_sig = None
     print("Done")
@@ -381,6 +411,7 @@ def _ensure_wifi(show_error_screen=True):
     backoff_s = 10
     attempts = 0
     while True:
+        watchdog.heartbeat()
         if connect_wifi():
             if attempts > 0:
                 print(f"WiFi recovered after {attempts + 1} attempts")
@@ -409,11 +440,47 @@ def _check_wifi_still_up():
         _ensure_wifi(show_error_screen=False)
 
 
+def _largest_free_block():
+    """Largest single allocation possible right now (free heap alone hides
+    fragmentation)."""
+    gc.collect()
+    lo, hi = 0, gc.mem_free()
+    while hi - lo > 1024:
+        mid = (lo + hi) // 2
+        try:
+            bytearray(mid)
+            lo = mid
+        except MemoryError:
+            hi = mid
+        gc.collect()
+    return lo
+
+
+def _log_heap():
+    global _heap_after_gc
+    try:
+        largest = _largest_free_block()
+        free, alloc = gc.mem_free(), gc.mem_alloc()
+        _heap_after_gc = (free, alloc, largest)
+        print(f"heap after gc: {free // 1024} KB free, {alloc // 1024} KB used, "
+              f"largest block {largest // 1024} KB")
+    except Exception as e:
+        print(f"heap stats failed: {e}")
+
+
+def _scheduled_reboot_due():
+    """Not while fetches are failing - a reboot would drop the last good reading."""
+    if REBOOT_EVERY_MS <= 0 or _consecutive_failures:
+        return False
+    return time.ticks_diff(time.ticks_ms(), _boot_ticks_ms) >= REBOOT_EVERY_MS
+
+
 def main():
     global _last_render_ticks_ms
 
     print(f"Booting Inky Frame Weather... (reset cause: {_reset_cause_name()})")
     _mount_sd()
+    watchdog.start(enabled=WATCHDOG_ENABLED, hang_minutes=WATCHDOG_HANG_MINUTES)
 
     # See _ensure_wifi docstring for why we retry forever rather than reset.
     # Without WiFi the webserver can't bind a socket, so /logs is unreachable in this state
@@ -433,17 +500,40 @@ def main():
         print(f"Failed to sync NTP time: {e}")
 
     while True:
+        watchdog.heartbeat()
         _check_wifi_still_up()
 
         now = time.ticks_ms()
         if _last_render_ticks_ms is None or \
                 time.ticks_diff(now, _last_render_ticks_ms) >= _next_interval_ms():
+            if _scheduled_reboot_due():
+                # Replaces this refresh: boot fetches and renders immediately.
+                _reboot(f"scheduled, uptime {time.ticks_diff(now, _boot_ticks_ms) // 3600000}h "
+                        f"(REBOOT_EVERY_HOURS = {REBOOT_EVERY_MS // 3600000})")
             _safe_render()
             _last_render_ticks_ms = time.ticks_ms()
-            gc.collect()
+            _log_heap()
 
         _poll_webserver()
         time.sleep_ms(POLL_INTERVAL_MS)
 
 
-main()
+def _run():
+    """Never return: on MicroPython that leaves the device idle at the REPL."""
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Ctrl-C over USB: stop the watchdog resetting the device, so the REPL stays usable.
+        watchdog.disarm()
+        print("Interrupted - watchdog disarmed, dropping to REPL")
+        raise
+    except Exception as e:
+        try:
+            logger.log_exception(e, label="Fatal: main loop crashed")
+        except Exception:
+            pass
+        time.sleep(5)
+        _reboot("main loop crashed")
+
+
+_run()

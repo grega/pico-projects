@@ -26,14 +26,21 @@ import time
 
 _RAM_BUFFER_BYTES = 4096
 _MAX_LOG_FILE_BYTES = 64 * 1024  # rotate at 64KB; two files = 128KB max on SD
+_STREAM_CHUNK_BYTES = 1024       # /logs is streamed from SD in chunks this size
+
+_SD_RETRY_MS = 60 * 1000        # while SD writes are failing, retry this often
 
 _ram = bytearray()
-_fh = None  # open append-mode handle to current.log (None when SD not attached)
+_fh = None  # open append-mode handle to current.log (None when SD not attached / offline)
 _current_path = None
 _previous_path = None
 _current_size = 0
 _ntp_synced = False
 _boot_ticks = time.ticks_ms()
+
+_sd_error = None                 # set while SD writes are failing
+_sd_retry_at = 0
+_backlog = bytearray()           # lines not yet written to SD (bounded like _ram)
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +92,7 @@ def attach_sd(log_dir):
         _fh.flush()
     except Exception as e:
         _fh = None
-        # Print bypasses _write's SD branch since _fh is None now.
+        _go_offline(e)
         print(f"logger: SD attach failed: {e}")
 
 
@@ -99,23 +106,46 @@ def mark_ntp_synced():
     print("--- NTP synced ---")
 
 
-def get_logs():
-    """Return concatenated previous.log + current.log bytes, or the RAM ring
-    if SD was never attached. Used by the /logs HTTP handler."""
-    if _fh is None:
-        return bytes(_ram)
-    try:
-        _fh.flush()
-    except OSError:
-        pass
-    out = bytearray()
-    for path in (_previous_path, _current_path):
+def stream_logs(write):
+    """Feed previous.log + current.log to `write` in small chunks, so a
+    fragmented heap can't fail it. Uses the RAM ring if SD was never attached,
+    and appends it if SD is offline."""
+    if _current_path is None:
+        write(bytes(_ram))
+        return
+    if _fh is not None:
         try:
-            with open(path, "rb") as f:
-                out.extend(f.read())
+            _fh.flush()
         except OSError:
             pass
-    return bytes(out)
+    buf = bytearray(_STREAM_CHUNK_BYTES)
+    mv = memoryview(buf)
+    for path in (_previous_path, _current_path):
+        try:
+            f = open(path, "rb")
+        except OSError:
+            continue
+        try:
+            while True:
+                n = f.readinto(buf)
+                if not n:
+                    break
+                write(mv[:n])
+        finally:
+            f.close()
+    if _fh is None:
+        write(b"\n--- SD logging offline (" + str(_sd_error).encode()
+              + b"); most recent lines from RAM follow ---\n")
+        write(bytes(_ram))
+
+
+def sd_state():
+    """'ok', 'not attached', or 'offline: <error>'."""
+    if _current_path is None:
+        return "not attached"
+    if _fh is not None:
+        return "ok"
+    return f"offline: {_sd_error}"
 
 
 def log_exception(e, label=None):
@@ -164,15 +194,36 @@ def _timestamp():
     return "[+{:9.3f}s]".format(secs)
 
 
+def _append_bounded(buf, data):
+    buf.extend(data)
+    overflow = len(buf) - _RAM_BUFFER_BYTES
+    if overflow > 0:
+        del buf[:overflow]
+
+
 def _write(data):
     # RAM ring always - cheap, bounded, useful even if SD goes away
-    _ram.extend(data)
-    overflow = len(_ram) - _RAM_BUFFER_BYTES
-    if overflow > 0:
-        del _ram[:overflow]
+    _append_bounded(_ram, data)
 
     if _fh is not None:
         _append_to_sd(data)
+    elif _current_path is not None:
+        _append_bounded(_backlog, data)
+        if time.ticks_diff(time.ticks_ms(), _sd_retry_at) >= 0:
+            _reopen_sd()
+
+
+def _go_offline(e):
+    """Record the error and schedule a retry. Writes to the RAM buffers
+    directly, not via print, to avoid recursing into the SD path."""
+    global _sd_error, _sd_retry_at
+    _sd_error = f"{type(e).__name__}: {e}"
+    _sd_retry_at = time.ticks_add(time.ticks_ms(), _SD_RETRY_MS)
+    note = (_timestamp() + " logger: SD write failed (" + _sd_error
+            + "); buffering in RAM, retrying every "
+            + str(_SD_RETRY_MS // 1000) + "s\n").encode()
+    _append_bounded(_ram, note)
+    _append_bounded(_backlog, note)
 
 
 def _append_to_sd(data):
@@ -183,13 +234,39 @@ def _append_to_sd(data):
         _current_size += len(data)
         if _current_size >= _MAX_LOG_FILE_BYTES:
             _rotate()
-    except OSError:
-        # SD removed or filesystem error - disable SD logging silently.
+    except OSError as e:
         try:
             _fh.close()
         except Exception:
             pass
         _fh = None
+        _append_bounded(_backlog, data)
+        _go_offline(e)
+
+
+def _reopen_sd():
+    """Resume SD logging and flush the backlog."""
+    global _fh, _current_size, _sd_error, _sd_retry_at
+    _sd_retry_at = time.ticks_add(time.ticks_ms(), _SD_RETRY_MS)
+    fh = None
+    try:
+        fh = open(_current_path, "ab")
+        fh.write(b"--- SD logging resumed (was offline: " + str(_sd_error).encode()
+                 + b"); buffered lines follow ---\n")
+        fh.write(_backlog)
+        fh.flush()
+        size = os.stat(_current_path)[6]
+    except OSError:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        return
+    _fh = fh
+    _current_size = size
+    _sd_error = None
+    del _backlog[:]
 
 
 def _rotate():
@@ -210,5 +287,6 @@ def _rotate():
     try:
         _fh = open(_current_path, "ab")
         _current_size = 0
-    except OSError:
+    except OSError as e:
         _fh = None
+        _go_offline(e)

@@ -25,7 +25,7 @@ The snap-on case was sourced from [MakerWorld](https://makerworld.com/en/models/
 
 See Pimoroni's installation guide to get the firmware installed: https://github.com/pimoroni/inky-frame
 
-In order to run the code locally ie. to test the display output using `ascii.py` (assumes [asdf](https://asdf-vm.com/)):
+In order to run the code locally, ie. to test the display output using `ascii.py`, (assumes [asdf](https://asdf-vm.com/)):
 
 ```
 asdf install
@@ -65,7 +65,11 @@ LONGITUDE = 00.0000  # max 4 decimal places
 UTC_OFFSET_HOURS = 0  # eg. for BST use 1, for CEST use 2
 SLEEP_INTERVAL_MINUTES = 60  # minutes between fetch + render cycles
 MAX_STALE_MINUTES = 360  # keep last good reading on screen this long (6h) before showing an error
+REBOOT_EVERY_HOURS = 6  # preventive reboot (replaces a scheduled refresh); 0 disables, max 144
+WATCHDOG_ENABLED = True  # set False before long USB/REPL sessions (see Reliability)
 ```
+
+The last three keys are optional - an older `config.py` without them gets these defaults.
 
 On a failed fetch the device keeps the last good reading on screen and retries
 sooner, backing off (5 → 10 → 20 → 40 min, capped at `SLEEP_INTERVAL_MINUTES`)
@@ -77,7 +81,7 @@ weather on the panel.
 
 ### 4. Upload to Inky Frame
 
-Bootstrap once over USB (with Thonny or `mpremote`): copy `main.py`, `webserver.py`, `dashboard.py`, `screen.py`, `logger.py`, `ascii.py`, `weather_utils.py`, `config.py`, and `secrets.py` to the device.
+Bootstrap once over USB (with Thonny or `mpremote`): copy `main.py`, `webserver.py`, `dashboard.py`, `screen.py`, `logger.py`, `watchdog.py`, `ascii.py`, `weather_utils.py`, `config.py`, and `secrets.py` to the device.
 
 `main.py` is the single entry point - it installs the log capture, mounts the SD card, connects to WiFi, starts the status webserver, then enters the fetch/render loop.
 
@@ -85,7 +89,7 @@ After the first boot, all subsequent code/config changes can be pushed over WiFi
 
 ## Pushing updates
 
-[`push.py`](./push.py) is a small dev-side script that POSTs files to the device's webserver and triggers a reboot. The device's IP is printed on boot - write it to `.push_host` (one line) so `push.py` finds it automatically. (Or pass `--host <ip>`, or set the `INKY_HOST` env var.)
+[`push.py`](./push.py) is a small dev-side script that POSTs files to the device's webserver and triggers a reboot. The device's IP is printed on boot - write it to `.push_host` so `push.py` finds it automatically (or pass `--host <ip>`, or set the `INKY_HOST` env var).
 
 ```bash
 echo "192.168.1.42" > .push_host
@@ -102,9 +106,9 @@ echo "192.168.1.42" > .push_host
 
 ## Status dashboard
 
-While the device is running, point a browser at `http://<device-ip>/` for a live status page (auto-refreshes every 5s):
+While the device is running, point a browser at `http://<device-ip>/` for a status page (auto-refreshes every 5s):
 
-- **Device**: IP, local time, uptime, WiFi RSSI, free heap.
+- **Device**: IP, local time, uptime, WiFi RSSI, free heap, heap after GC (incl. largest free block), watchdog state, SD logging state, firmware version.
 - **Weather fetch**: location, last fetch age + status (with failure count), age of the data currently shown (flagged `stale, retrying` during an outage), next refresh ETA.
 - Footer links: `/status` (JSON snapshot), `/logs` (rotating log on SD, 4 KB RAM fallback), `/logs?download=1` (save as `device.log`), `/ascii` (ASCII render of the latest weather), `/config` (current `config.py` source).
 - Reboot button (POSTs to `/reboot`).
@@ -121,6 +125,19 @@ curl http://<device-ip>/logs
 ### Logs
 
 Every `print()` is mirrored to `/sd/logs/current.log` (rotating to `previous.log` at 64 KB, so SD usage stays bounded at ~128 KB). Logs survive reboots, so if the device fails mid-boot you can either pull the card or hit `/logs?download=1` after recovery to see what happened. Lines before the NTP sync are timestamped with seconds since boot (`[+12.345s]`); wall-clock timestamps thereafter.
+
+`/logs` streams from SD in 1 KB chunks, so it works however fragmented the heap is. If an SD write fails, logging carries on in RAM, retries the card every 60 s, and writes the buffered lines once it's back; the dashboard's *SD logging* row shows when it's offline.
+
+## Reliability
+
+- **Network timeouts** - `requests.get` uses a 20 s socket timeout, so a stalled connection is retried rather than blocking forever.
+- **Scheduled reboot** (`REBOOT_EVERY_HOURS`, default 6) - replaces the refresh due after that much uptime (boot fetches and renders immediately). Skipped while fetches are failing.
+- **Watchdog** ([`watchdog.py`](./watchdog.py)) - resets the device if the main loop stops checking in for 15 min, or the chip wedges. Only arms after its timer has been seen ticking through an e-ink refresh; state is shown on the dashboard.
+- **Crash guard** - an unhandled exception in the main loop is logged, then the device reboots.
+
+Deliberate resets log `Rebooting: <reason>`; a `WDT_RESET` boot without one means the watchdog fired. Heap stats (`heap after gc: ...`) are logged after every cycle.
+
+**USB / REPL:** once armed, the watchdog can't be turned off: it resets the device unless it's signalled every few seconds. After Ctrl-C the timer keeps signalling it, so the REPL stays usable; after a soft reset nothing does, so the device resets a few seconds later. For longer sessions, set `WATCHDOG_ENABLED = False` and run `./push.py config push` first.
 
 ## ASCII Output
 

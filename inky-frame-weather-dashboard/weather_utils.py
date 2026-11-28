@@ -92,6 +92,22 @@ def weather_url(lat, lon):
     # used to print the URL in main.py for debugging
     return f"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat}&lon={lon}"
 
+HTTP_TIMEOUT_S = 20  # connect, TLS handshake and each read
+_timeout_supported = True
+
+
+def _http_get(url, headers):
+    global _timeout_supported
+    if _timeout_supported:
+        try:
+            return requests.get(url, headers=headers, timeout=HTTP_TIMEOUT_S)
+        except TypeError as e:
+            # Older urequests lacks the timeout kwarg.
+            _timeout_supported = False
+            print(f"fetch_weather: requests.get rejected timeout= ({e}); continuing without")
+    return requests.get(url, headers=headers)
+
+
 def fetch_weather(lat, lon, max_attempts=3, retry_delay_s=5):
     """Fetch + parse JSON from the YR API. Retries on transient failure
     (network errors, non-200 responses, JSON parse failures). Each attempt
@@ -103,7 +119,7 @@ def fetch_weather(lat, lon, max_attempts=3, retry_delay_s=5):
         response = None
         try:
             print(f"fetch_weather: attempt {attempt}/{max_attempts} GET {url}")
-            response = requests.get(url, headers=headers)
+            response = _http_get(url, headers)
             status = getattr(response, "status_code", None)
             if status != 200:
                 # YR returns 203 for deprecated endpoints, 429 for rate limits,
@@ -116,7 +132,8 @@ def fetch_weather(lat, lon, max_attempts=3, retry_delay_s=5):
                 print(f"fetch_weather: HTTP {status} (body: {body_peek!r})")
             else:
                 data = response.json()
-                print(f"fetch_weather: ok, {len(str(data))} chars of JSON")
+                # .content is cached by .json(), so no extra allocation.
+                print(f"fetch_weather: ok, {len(response.content)} bytes")
                 return data
         except Exception as e:
             print(f"fetch_weather: attempt {attempt} raised {type(e).__name__}: {e}")

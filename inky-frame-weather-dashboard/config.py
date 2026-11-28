@@ -22,3 +22,9 @@ SLEEP_INTERVAL_MINUTES = 60
 # displayed data is older than this, whether the API is failing or WiFi is
 # down, we give up and show the error screen.
 MAX_STALE_MINUTES = 360
+
+# Preventive reboot after this much uptime
+REBOOT_EVERY_HOURS = 6
+
+# Resets the device if the main loop hangs
+WATCHDOG_ENABLED = True

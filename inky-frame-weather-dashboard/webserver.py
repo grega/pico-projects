@@ -160,6 +160,9 @@ def _parse_headers(block):
 
 
 def _send(conn, status, content_type, body, extra_headers=None):
+    """`body` is str, bytes, or a callable taking write(bytes) to stream the
+    response (sent without Content-Length; the client reads until close)."""
+    streaming = callable(body)
     if isinstance(body, str):
         body = body.encode()
     status_text = {200: "OK", 400: "Bad Request", 404: "Not Found",
@@ -167,13 +170,18 @@ def _send(conn, status, content_type, body, extra_headers=None):
     lines = [
         f"HTTP/1.0 {status} {status_text}",
         f"Content-Type: {content_type}",
-        f"Content-Length: {len(body)}",
-        "Connection: close",
     ]
+    if not streaming:
+        lines.append(f"Content-Length: {len(body)}")
+    lines.append("Connection: close")
     if extra_headers:
         for name, value in extra_headers.items():
             lines.append(f"{name}: {value}")
     header = ("\r\n".join(lines) + "\r\n\r\n").encode()
-    conn.sendall(header + body)
+    if streaming:
+        conn.sendall(header)
+        body(conn.sendall)
+    else:
+        conn.sendall(header + body)
 
 

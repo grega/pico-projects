@@ -101,16 +101,39 @@ def _esc(s):
             .replace('"', "&quot;"))
 
 
+def _status_span(text, ok):
+    cls = "fetch-ok" if ok else "fetch-fail"
+    return f'<span class="{cls}">{_esc(text)}</span>'
+
+
 def _render_device(info):
+    uptime = _fmt_duration(info.get("uptime_s"))
+    every_h = info.get("reboot_every_hours")
+    if every_h:
+        uptime += f' <span class="muted">(scheduled reboot every {every_h}h)</span>'
+
+    heap_gc = info.get("heap_after_gc")
+    heap_gc_html = '<span class="muted">n/a until first refresh</span>'
+    if heap_gc:
+        heap_gc_html = (f'{_fmt_bytes(heap_gc.get("free_bytes"))} free, '
+                        f'largest block {_fmt_bytes(heap_gc.get("largest_block_bytes"))}')
+
+    sd = info.get("sd_logging") or "n/a"
+    wd = info.get("watchdog") or "n/a"
+
     return (
         '<article>'
         '<header>Device</header>'
         '<table>'
         f'<tr><th>IP</th><td>{_esc(info.get("ip"))}</td></tr>'
         f'<tr><th>Local time</th><td>{_esc(info.get("local_time")) or "n/a"}</td></tr>'
-        f'<tr><th>Uptime</th><td>{_fmt_duration(info.get("uptime_s"))}</td></tr>'
+        f'<tr><th>Uptime</th><td>{uptime}</td></tr>'
         f'<tr><th>WiFi RSSI</th><td>{_rssi_label(info.get("rssi_dbm"))}</td></tr>'
         f'<tr><th>Free heap</th><td>{_fmt_bytes(info.get("free_heap_bytes"))} (alloc: {_fmt_bytes(info.get("alloc_heap_bytes"))})</td></tr>'
+        f'<tr><th>Heap after GC</th><td>{heap_gc_html}</td></tr>'
+        f'<tr><th>Watchdog</th><td>{_status_span(wd, wd == "armed")}</td></tr>'
+        f'<tr><th>SD logging</th><td>{_status_span(sd, sd == "ok")}</td></tr>'
+        f'<tr><th>Firmware</th><td><span class="muted">{_esc(info.get("firmware")) or "n/a"}</span></td></tr>'
         '</table>'
         '</article>'
     )
