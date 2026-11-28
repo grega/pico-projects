@@ -7,9 +7,9 @@
 # WiFi credentials live in secrets.py and are never pushed over the network
 
 # Location configuration
-LOCATION_NAME = "Bradford-on-Avon"
-LATITUDE  = 51.3469  # max 4 decimal places
-LONGITUDE = -2.2558  # max 4 decimal places
+LOCATION_NAME = "Location Name"
+LATITUDE  = 51.5285  # max 4 decimal places
+LONGITUDE = -0.2664  # max 4 decimal places
 
 # Time configuration
 UTC_OFFSET_HOURS = 0  # eg. for BST use 1, for CEST use 2
